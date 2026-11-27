@@ -50,14 +50,14 @@
 
 import { randomUUID } from "node:crypto";
 import { closeSync, existsSync, lstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import type { InboxLaunchNotReady, InboxLaunchRecord } from "@plannotator/core/inbox-types";
 import { childEnv } from "@plannotator/shared/child-env";
 import { getDefaultPlannotatorDataDir } from "@plannotator/shared/data-dir";
 import { piSessionClaimFileOf, readPiSessionClaims, type PiSessionClaim } from "@plannotator/shared/inbox/pi-session-claim";
-import { agentVersionRun, createAgentEnvironmentFor } from "./inbox-agents";
+import { agentVersionRun, createAgentEnvironmentFor, type AgentEnvironment } from "./inbox-agents";
 import { inboxCommandBeforeName, inboxProcessStartedAt } from "./inbox-rex-resume";
-import { launchChoiceArgs, parsePiChoices } from "@plannotator/core/inbox-launch-choice";
+import { launchChoiceArgs, parsePiChoices, type InboxLaunchChoices } from "@plannotator/core/inbox-launch-choice";
 import { LAUNCH_CHOICES_RUN_MS, launchChoiceCache } from "./inbox-launch-choice";
 import { shellQuote, versionAtLeast } from "./inbox-launch-claude";
 import { launchShellSwitches, launchSpawnEnv, type LaunchEnv } from "./inbox-launch-env";
@@ -135,8 +135,16 @@ export interface PiLaunchFlavor {
   extension(env: (name: string) => string | undefined, home: string, agentDir: string): { ok: true } | { ok: false; reason: string; code?: InboxLaunchNotReady };
   /** Its default sessions folders for `cwd` (Delete of a scratch folder purges the session files there whose header names it). */
   sessionDirs(agentDir: string, cwd: string, home: string, env: (name: string) => string | undefined): string[];
-  /** The model and effort menus (`--help`, `--list-models`). */
-  choices: boolean;
+  /** The model and effort menus from its CLI (`path`), or false for none. */
+  choices: false | ((e: AgentEnvironment, path: string) => Promise<Omit<InboxLaunchChoices, "last"> | null>);
+  /**
+   * An agent that picks its own ids may still open one the Inbox picks: the session's file, its header alone, written
+   * where the agent keeps `folder`'s sessions before it starts (`file`: where it is, once known), named `name` while it
+   * holds no turn. It returns that file, and throws with the reason it could not.
+   */
+  prepare?(input: { path: string; folder: string; session: string; name: string; env: LaunchEnv; file: string | null }): Promise<string>;
+  /** A first start on a prepared file that failed: the file goes while it holds no turn. */
+  discard?(file: string): void;
 }
 
 /** Pi's own settings file under its agent dir, or null. */
@@ -163,7 +171,13 @@ export const PI_FLAVOR: PiLaunchFlavor = {
   extension: (_env, _home, agentDir) =>
     piExtensionListed(piSettingsText(agentDir)) ? { ok: true } : { ok: false, reason: "Plannotator's Pi extension is not installed (pi install npm:@plannotator/pi-extension)" },
   sessionDirs: (agentDir, cwd) => [piSessionDirOf(agentDir, cwd)],
-  choices: true,
+  // Help with no `--thinking` (an older Pi) means no menu.
+  async choices(e, path) {
+    const help = await e.run([path, "--help"], { timeoutMs: LAUNCH_CHOICES_RUN_MS });
+    if (help.exitCode !== 0 || help.timedOut || !/--thinking <level>/.test(help.stdout)) return null;
+    const models = await e.run([path, "--list-models"], { timeoutMs: LAUNCH_CHOICES_RUN_MS });
+    return parsePiChoices(help.stdout, models.exitCode === 0 && !models.timedOut ? models.stdout : null);
+  },
 };
 
 // ── Pure helpers (unit-tested) ──
@@ -438,12 +452,16 @@ interface PiHandoff {
   sawLive: boolean;
 }
 
-/** `launch/<id>/pi-session.json`: the session file Pi named, and whether it was on disk when its last process ended. */
+/**
+ * `launch/<id>/pi-session.json`: the session file Pi named, and whether it was on disk when its last process ended.
+ * `header`: the Inbox wrote that file's header before the first start (Oh My Pi on an id the Inbox picked).
+ */
 interface PiSessionRecord {
   file: string;
   written: boolean;
   /** `--resume` once answered with another session that does not lead back to this one: it is not started again. */
   stray?: true;
+  header?: true;
 }
 
 /**
@@ -498,8 +516,9 @@ export function createPiLaunchHost(ctx: LaunchHostContext, options: { handoffMs?
   const recordFile = (launchId: string) => join(ctx.launchDir(launchId), "pi-session.json");
   const readRecord = (launchId: string): PiSessionRecord | null => {
     try {
-      const record = JSON.parse(readFileSync(recordFile(launchId), "utf8")) as { file?: unknown; written?: unknown; stray?: unknown };
-      return typeof record.file === "string" ? { file: record.file, written: record.written === true, ...(record.stray === true ? { stray: true as const } : {}) } : null;
+      const record = JSON.parse(readFileSync(recordFile(launchId), "utf8")) as { file?: unknown; written?: unknown; stray?: unknown; header?: unknown };
+      if (typeof record.file !== "string") return null;
+      return { file: record.file, written: record.written === true, ...(record.stray === true ? { stray: true as const } : {}), ...(record.header === true ? { header: true as const } : {}) };
     } catch {
       return null;
     }
@@ -708,6 +727,26 @@ export function createPiLaunchHost(ctx: LaunchHostContext, options: { handoffMs?
    */
   const freshSession = (got: PiState, p: PiProcess, unsaved = true): boolean =>
     (got.messageCount ?? 0) === 0 && !knownIds(p).has(got.id.toLowerCase()) && !(unsaved && got.file && existsSync(got.file));
+
+  /**
+   * The session file an agent that picks its own ids opens as the id the Inbox picked (`flavor.prepare`), written before
+   * its start and recorded with `header`: the one the record names for `session`, else a new one where the agent keeps
+   * the folder's sessions. The reason when it could not be.
+   */
+  const prepareSession = async (launch: InboxLaunchRecord, session: string, name: string, login: Readonly<LaunchEnv>): Promise<{ ok: true; file: string } | { ok: false; text: string }> => {
+    const env = piSpawnEnv(login.PATH ? login : (await ctx.environment()).env as LaunchEnv, dataDirArg());
+    const path = createAgentEnvironmentFor({ platform: ctx.platform, homeDir: ctx.homeDir, env }).which(BIN) ?? (await ctx.environment()).which(BIN);
+    if (!path) return { ok: false, text: `${BIN} is not on the login PATH.` };
+    const record = readRecord(launch.id);
+    const known = record?.header && basename(record.file).endsWith(`_${session}.jsonl`) ? record.file : null;
+    try {
+      const file = await flavor.prepare!({ path, folder: launch.folder, session, name, env, file: known });
+      writeRecord(launch.id, { file, written: true, header: true });
+      return { ok: true, file };
+    } catch (error) {
+      return { ok: false, text: error instanceof Error ? error.message : String(error) };
+    }
+  };
   /**
    * One process for `session` in the launch's folder; resolves once it answered (or could not). Nothing is spawned
    * once `cancelled()`. `session` null (an agent that picks its own id): a new session, whose id its `get_state` says.
@@ -721,7 +760,7 @@ export function createPiLaunchHost(ctx: LaunchHostContext, options: { handoffMs?
     if (!path) return { ok: false, cancelled: false, missing: true, text: `${BIN} is not on the login PATH.`, output: `${BIN} not found` };
     // The last moment a Stop, Delete or Open in Terminal can keep the process from being made at all.
     if (cancelled()) return { ok: false, cancelled: true, missing: false, text: "", output: "" };
-    const argv = flavor.argv(path, session, name, flavor.choices ? launchChoiceArgs(PI, { model: launch.model, effort: launch.effort }) : []);
+    const argv = flavor.argv(path, session, name, flavor.choices ? launchChoiceArgs(flavor.agent, { model: launch.model, effort: launch.effort }) : []);
     let proc: ReturnType<typeof Bun.spawn>;
     try {
       proc = Bun.spawn(argv, { cwd: launch.folder, env, stdin: "pipe", stdout: "pipe", stderr: "pipe", windowsHide: true });
@@ -816,7 +855,8 @@ export function createPiLaunchHost(ctx: LaunchHostContext, options: { handoffMs?
         // Oh My Pi takes no name on argv: the thread's name, as Pi's `--name` gives it.
         if (name.trim()) await request(p, { type: "set_session_name", name: name.trim() }, 5_000);
       }
-      if (got.file) writeRecord(launch.id, { file: got.file, written: existsSync(got.file) });
+      // A file whose header the Inbox wrote stays marked so (`prepareSession`).
+      if (got.file) writeRecord(launch.id, { file: got.file, written: existsSync(got.file), ...(readRecord(launch.id)?.header ? { header: true as const } : {}) });
       ctx.startLog(launch.id, `${BIN} ${argv.slice(1).join(" ")}\nready: session ${id}${got.file ? `, ${got.file}` : ""}`);
       return { ok: true, session: id };
     }
@@ -915,12 +955,7 @@ export function createPiLaunchHost(ctx: LaunchHostContext, options: { handoffMs?
     if (!flavor.choices) return null;
     const e = await ctx.environment();
     const path = e.which(BIN);
-    if (!path) return null;
-    // Help with no `--thinking` (an older Pi) means no menu.
-    const help = await e.run([path, "--help"], { timeoutMs: LAUNCH_CHOICES_RUN_MS });
-    if (help.exitCode !== 0 || help.timedOut || !/--thinking <level>/.test(help.stdout)) return null;
-    const models = await e.run([path, "--list-models"], { timeoutMs: LAUNCH_CHOICES_RUN_MS });
-    return parsePiChoices(help.stdout, models.exitCode === 0 && !models.timedOut ? models.stdout : null);
+    return path ? flavor.choices(e, path) : null;
   });
 
   /** The Pis that run `session` now by `listing` (argv or claim), not one this Inbox runs in the background. */
@@ -958,10 +993,25 @@ export function createPiLaunchHost(ctx: LaunchHostContext, options: { handoffMs?
     /** Pi never refuses a folder: in RPC mode its project trust only decides which project resources load. */
     trusts: () => true,
 
-    /** Pi on the id the Inbox picks now; Oh My Pi on its own, as its `get_state` says it. */
-    async start(launch: InboxLaunchRecord, input: { name: string; login: LaunchEnv }) {
-      const result = await spawnPi(launch, flavor.ids === "inbox" ? randomUUID() : null, input.name, input.login, () => false);
+    /**
+     * Pi on the id the Inbox picks now. Oh My Pi on one too, its file's header written first (`prepareSession`); when
+     * that could not be, on an id of its own, as its `get_state` says it. `input.session`: the one Start in Rex made.
+     */
+    async start(launch: InboxLaunchRecord, input: { name: string; login: LaunchEnv; session?: string }) {
+      let session = flavor.ids === "inbox" ? (input.session ?? randomUUID()) : null;
+      let prepared: string | null = null;
+      if (flavor.prepare) {
+        const id = input.session ?? randomUUID();
+        const made = await prepareSession(launch, id, input.name, input.login);
+        if (made.ok) {
+          session = id;
+          prepared = made.file;
+        } else ctx.startLog(launch.id, `${BIN}: ${made.text}; it starts on an id of its own`);
+      }
+      const result = await spawnPi(launch, session, input.name, input.login, () => false);
       if (!result.ok) {
+        // Try again writes another: the one written for this start goes while it holds no turn.
+        if (prepared) flavor.discard?.(prepared);
         ctx.startLog(launch.id, result.output);
         return { ok: false as const, code: result.missing ? ("missing" as const) : ("failed" as const), text: result.text };
       }
@@ -1006,15 +1056,24 @@ export function createPiLaunchHost(ctx: LaunchHostContext, options: { handoffMs?
     },
 
     async rexCommand(launch: InboxLaunchRecord, input: { name: string; login: LaunchEnv; resume: boolean; fresh?: boolean }) {
-      const session = input.resume && launch.session ? launch.session : randomUUID();
+      const again = input.resume && !!launch.session;
+      const session = again ? launch.session! : randomUUID();
+      // Oh My Pi opens the Inbox's id only from a file: written before the tab starts (renamed while it holds no turn).
+      if (flavor.prepare && (!again || readRecord(launch.id)?.header)) {
+        const made = await prepareSession(launch, session, input.name, input.login);
+        if (!made.ok) {
+          ctx.startLog(launch.id, `${BIN}: ${made.text}`);
+          return { ok: false as const, code: "failed" as const, text: piCause(made.text) };
+        }
+      }
       const dataDir = dataDirArg();
-      const choice = launchChoiceArgs(PI, { model: launch.model, effort: launch.effort });
+      const choice = launchChoiceArgs(flavor.agent, { model: launch.model, effort: launch.effort });
       const env = ["PLANNOTATOR_INBOX_TOOL=1", ...(dataDir ? [`PLANNOTATOR_DATA_DIR=${dataDir}`] : [])];
       // Named for its thread, as a background start is (`piArgv`): without it Pi names the session itself, and the list's
       // row reads that name. A session started again keeps the name it has (the person may have renamed it), as Claude's.
-      // One that never took a turn (`fresh`) is named as a first start is.
-      const named = input.resume && !input.fresh ? [] : ["--name", input.name.trim() || "Inbox"];
-      const command = `cd ${shellQuote(launch.folder)} && exec env ${[...env, "pi", "--session-id", session, ...named, ...choice].map(shellQuote).join(" ")}`;
+      // One that never took a turn (`fresh`) is named as a first start is. Oh My Pi's name is in the file it opens.
+      const named = flavor.prepare || (input.resume && !input.fresh) ? [] : ["--name", input.name.trim() || "Inbox"];
+      const command = `cd ${shellQuote(launch.folder)} && exec env ${[...env, ...flavor.terminalArgs(session), ...named, ...choice].map(shellQuote).join(" ")}`;
       return { ok: true as const, session, ref: session, command };
     },
 
@@ -1088,11 +1147,16 @@ export function createPiLaunchHost(ctx: LaunchHostContext, options: { handoffMs?
         if (record?.stray) return { exitCode: 1, text: `${BIN} ${session}: it answered with another session before; nothing started`, failure: { code: "failed", text: STRAY(NAME) } };
         const gone = record?.written === true && !existsSync(record.file);
         // An agent that picks its own ids continues a session only from its file (`--resume`): with none on disk there
-        // is nothing to continue (it never saved one: stopped before its first answer; or the file was removed).
-        if (flavor.ids === "agent" && record && !existsSync(record.file)) {
+        // is nothing to continue (it never saved one: stopped before its first answer; or the file was removed). One
+        // whose header the Inbox wrote is written again (Pi's way: it continues with no memory, and the thread says so).
+        if (flavor.ids === "agent" && record && !record.header && !existsSync(record.file)) {
           const text = gone ? `${NAME}'s session file for this thread is gone (${ctx.displayFolder(record.file)}), so it can't continue it.` : `${NAME} had not saved this session yet, so there is nothing to continue.`;
           ctx.startLog(launch.id, `${BIN} ${session}: no session file at ${record.file}; nothing started`);
           return { exitCode: 1, text: `no session file at ${record.file}`, failure: { code: "failed", text: `${text} Start a new ${NAME} session.` } };
+        }
+        if (record?.header && flavor.prepare) {
+          const made = await prepareSession(launch, session, nameOf(launch), login);
+          if (!made.ok) return { exitCode: 1, text: made.text, failure: { code: "failed", text: `${NAME} did not start again: ${piCause(made.text)}` } };
         }
         const result = await spawnPi(launch, session, nameOf(launch), login, () => mark.cancel !== null);
         // (Oh My Pi's `--resume` reopens its file; Pi's `--session-id` makes the session when it has none.)

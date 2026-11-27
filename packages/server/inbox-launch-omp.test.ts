@@ -1,18 +1,21 @@
 /**
  * Oh My Pi's launch host (inbox-launch-omp.ts: the Pi launcher with Oh My Pi's flavor) against the fake `omp`
- * (tests/helpers/fake-omp/), never the real one. What each test guards: a start lets Oh My Pi pick the session id and
- * takes it from `get_state`, names the session for its thread over RPC, and runs in the picked folder (home too); Stop
- * then a reply continues that session with `--resume <id>` on the same file; a session Oh My Pi never saved is said
- * plainly instead of started under another id; its extension dialog is answered Cancel under Oh My Pi's name; the row
- * is offered only with `omp` new enough and the extension in Oh My Pi's plugin record (or its settings), and the
- * not-ready line names the one command; the stopped line; the scratch purge in Oh My Pi's own sessions folder.
+ * (tests/helpers/fake-omp/), never the real one. What each test guards: a start asks Oh My Pi where it keeps the
+ * folder's sessions, writes there a session file's header on the id the Inbox picked (named for its thread), and runs
+ * `--resume <id>` in the picked folder (home too); a failed start removes that file; Stop then a reply reopens it, before
+ * the first answer too, and one that is gone is written again with a note in the thread; Start in Rex runs
+ * `omp --resume <id>` on its file; the model and thinking menus; when Oh My Pi can't say where, it starts on its own id
+ * (from `get_state`), named over RPC, and a session it never saved is said plainly instead of started under another id;
+ * its extension dialog is answered Cancel under Oh My Pi's name; the row is offered only with `omp` new enough and the
+ * extension in Oh My Pi's plugin record (installed or linked; or its settings), and the not-ready line names the one
+ * command; the stopped line; the scratch purge in Oh My Pi's own sessions folder.
  * Its own ids: a new start that Auto Resume put in an earlier session asks for a new one (or refuses, nothing sent);
  * a resume answered as a newer copy that leads back is taken, one that does not is refused once and not started
  * again; an id that is not one is never taken; a session never saved gets no "your reply continues it"; the article.
  * A small bridge in the test's data dir stands in for the Inbox's.
  */
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { InboxLaunchRecord, InboxMessage } from "@plannotator/core/inbox-types";
@@ -24,7 +27,7 @@ import type { FakePi } from "../../tests/helpers/fake-pi";
 import { createAgentEnvironmentFor } from "./inbox-agents";
 import type { LaunchHostContext, LaunchLive } from "./inbox-launch-host";
 import type { LaunchEnv } from "./inbox-launch-env";
-import { createOhMyPiLaunchHost, ompAgentDir, ompPluginsDirs, ompSessionDirOf, ompSessionsRoot, OMP_STOPPED_NOTE } from "./inbox-launch-omp";
+import { createOhMyPiLaunchHost, ompAgentDir, ompPluginInstalled, ompPluginsDirs, ompSessionDirOf, ompSessionsRoot, OMP_STOPPED_NOTE } from "./inbox-launch-omp";
 import { piSessionContinues, piSessionProcesses } from "./inbox-launch-pi";
 
 const cleanup: (() => void | Promise<void>)[] = [];
@@ -156,10 +159,12 @@ function setup(config: Parameters<typeof installFakeOmp>[0]["config"] = { noConn
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+/** Oh My Pi can't say where it keeps the folder's sessions: the Inbox starts it on an id of its own. */
+const NO_DIR = { dirFail: "Error: no sessions folder" };
 
-describe("Oh My Pi's own session ids, against the fake omp", () => {
+describe("Oh My Pi's own session ids (it could not say where it keeps the folder's sessions), against the fake omp", () => {
   test("Auto Resume on: a new start never lands in the earlier conversation; the Inbox asks for a new session and takes that one", async () => {
-    const { fake, host, started, saved, names, rpc } = setup({ noConnect: true, turnOnStart: true, turnError: "401 expired" });
+    const { fake, host, started, saved, names, rpc } = setup({ ...NO_DIR, noConnect: true, turnOnStart: true, turnError: "401 expired" });
     const first = await saved();
     const [firstFile] = fake.sessionFiles();
     const before = readFileSync(firstFile!, "utf8");
@@ -175,7 +180,7 @@ describe("Oh My Pi's own session ids, against the fake omp", () => {
   }, 15_000);
 
   test("Auto Resume on and the new session refused: nothing starts, nothing is sent, and the line says what to do", async () => {
-    const { fake, host, saved, env } = setup({ noConnect: true, turnOnStart: true, turnError: "401 expired" });
+    const { fake, host, saved, env } = setup({ ...NO_DIR, noConnect: true, turnOnStart: true, turnError: "401 expired" });
     const first = await saved();
     fake.configure({ autoResume: true, newSessionCancelled: true });
     const launch: InboxLaunchRecord = { id: "lch_01J00000000000000000000099", agent: "oh-my-pi", session_ref: null, folder: first.launch.folder, scratch: false, started_at: new Date().toISOString() };
@@ -242,7 +247,7 @@ describe("Oh My Pi's own session ids, against the fake omp", () => {
   });
 
   test("a session Oh My Pi never saved: neither stopped line promises a reply continues it", async () => {
-    const { fake, host, started, restarted, saved } = setup({ noConnect: true });
+    const { fake, host, started, restarted, saved } = setup({ ...NO_DIR, noConnect: true });
     const { launch, session } = await started();
     const pid = fake.starts()[0]!.pid;
     process.kill(pid, "SIGKILL"); // inbox-guard: own child (the test's fake omp, not an Inbox)
@@ -293,26 +298,77 @@ describe("Oh My Pi's session lineage", () => {
 });
 
 describe("Oh My Pi's launch host, against the fake omp", () => {
-  test("start: Oh My Pi picks the session id, the Inbox reads it from get_state and names the session for its thread", async () => {
+  test("start: the Inbox picks the session id, writes its file's header (named for the thread) where Oh My Pi said, and starts it with --resume", async () => {
     const { fake, host, folder, started, names } = setup();
     const { session, launch } = await started();
-    expect(session).toMatch(/^[0-9a-f-]{36}$/);
+    expect(session).toMatch(UUID);
     expect(launch.session_ref).toBe(session);
+    // Oh My Pi said where it keeps the folder's sessions: a fresh RPC omp there, no extensions, Auto Resume off.
+    const [question] = fake.questions();
+    expect(question!.cwd).toBe(folder);
+    expect(question!.argv).toEqual(expect.arrayContaining(["--mode", "rpc", "--allow-home", "--no-extensions", "--config"]));
     const [call] = fake.starts();
-    // No session id or name on argv (it takes neither); in the folder picked, home included.
-    expect(call!.argv).toEqual(["--mode", "rpc", "--allow-home"]);
+    expect(call!.argv).toEqual(["--mode", "rpc", "--allow-home", "--resume", session]);
     expect(call!.cwd).toBe(folder);
     expect(call!.inboxTool).toBe("1");
-    expect(names()).toEqual([{ sessionId: session, name: "Tidy the readme" }]);
+    const [file] = fake.sessionFiles();
+    expect(file!.endsWith(`_${session}.jsonl`)).toBe(true);
+    expect(JSON.parse(readFileSync(file!, "utf8").split("\n")[0]!)).toMatchObject({ type: "session", version: 3, id: session, cwd: folder, title: "Tidy the readme", titleSource: "user" });
+    // Named by its header: nothing set over RPC.
+    expect(names()).toEqual([]);
     expect((await host.sessions())(session)).toEqual({ status: "idle", state: "running", waitingFor: null });
-    // Starting in Rex and the model menus are Pi's only, for now.
-    expect(host.rexCommand).toBeUndefined();
-    expect(host.choices).toBeUndefined();
     expect(host.sessionHost).toBe("pi");
   });
 
-  test("Stop before Oh My Pi ever answered: it saved no session file, so a reply says there is nothing to continue and starts nothing", async () => {
+  test("start when Oh My Pi can't say where it keeps the folder's sessions: it picks the id, read from get_state, and the Inbox names the session over RPC", async () => {
+    const { fake, started, names } = setup({ ...NO_DIR, noConnect: true });
+    const { session } = await started();
+    expect(session).toMatch(UUID);
+    expect(fake.starts()[0]!.argv).toEqual(["--mode", "rpc", "--allow-home"]);
+    expect(names()).toEqual([{ sessionId: session, name: "Tidy the readme" }]);
+  });
+
+  test("a start that fails removes the file it wrote (it holds no turn), so Try again writes another", async () => {
+    const { fake, host, env, folder } = setup({ noConnect: true, startFail: "Error: no API key" });
+    const launch: InboxLaunchRecord = { id: "lch_01J00000000000000000000098", agent: "oh-my-pi", session_ref: null, folder, scratch: false, started_at: new Date().toISOString() };
+    mkdirSync(join(folder, "..", "data", "inbox", "launch", launch.id), { recursive: true });
+    const result = await host.start(launch, { name: "Tidy the readme", login: env });
+    expect(result.ok).toBe(false);
+    expect(fake.questions()).toHaveLength(1);
+    expect(fake.sessionFiles()).toEqual([]);
+  });
+
+  test("Stop before Oh My Pi ever answered: a reply reopens the file the Inbox wrote, on the same id", async () => {
     const { fake, host, started } = setup({ noConnect: false });
+    const { launch, session } = await started();
+    await host.stop(session);
+    expect(fake.exits().filter((exit) => exit.sessionId === session)).toMatchObject([{ why: "stdin", aborted: true }]);
+    const [file] = fake.sessionFiles();
+    const resumed = await host.resume(launch);
+    expect(resumed.failure).toBeNull();
+    expect(fake.starts()).toHaveLength(2);
+    expect(fake.starts()[1]!.argv).toEqual(["--mode", "rpc", "--allow-home", "--resume", session]);
+    expect(fake.sessionFiles()).toEqual([file]);
+    // The question is asked once: the record names the file.
+    expect(fake.questions()).toHaveLength(1);
+  });
+
+  test("a reply after the file the Inbox wrote is gone: written again, and the thread says the session goes on with no memory", async () => {
+    const { fake, host, started, agentNotes } = setup({ noConnect: false });
+    const { launch, session, root } = await started();
+    await host.stop(session);
+    const [file] = fake.sessionFiles();
+    rmSync(file!);
+    const resumed = await host.resume(launch);
+    expect(resumed.failure).toBeNull();
+    expect(fake.starts()[1]!.argv).toEqual(["--mode", "rpc", "--allow-home", "--resume", session]);
+    expect(JSON.parse(readFileSync(file!, "utf8").split("\n")[0]!)).toMatchObject({ id: session, title: "Tidy the readme" });
+    const note = await until("the note in the thread", () => agentNotes(root).find((m) => m.body.includes("gone")));
+    expect(note.body).toContain("continues with no memory of what came before");
+  });
+
+  test("Stop before Oh My Pi ever answered, on an id of its own: it saved no session file, so a reply says there is nothing to continue and starts nothing", async () => {
+    const { fake, host, started } = setup({ ...NO_DIR, noConnect: false });
     const { launch, session } = await started();
     await host.stop(session);
     expect(fake.exits()).toMatchObject([{ sessionId: session, why: "stdin", aborted: true }]);
@@ -325,8 +381,8 @@ describe("Oh My Pi's launch host, against the fake omp", () => {
   test("a session Oh My Pi saved: Stop, then a reply resumes that id and file", async () => {
     const { fake, host, started } = setup({ noConnect: true, turnOnStart: true, turnError: "401 expired" });
     const { launch, session } = await started();
-    // Its first turn ended (as an answer, it writes the session file).
-    await until("the session file", () => fake.sessionFiles().length === 1);
+    // Its first turn ended (an answer is in the file).
+    await until("the answer in the session file", () => fake.sessionFiles().length === 1 && readFileSync(fake.sessionFiles()[0]!, "utf8").includes('"message"'));
     await host.stop(session);
     const resumed = await host.resume(launch);
     expect(resumed.failure).toBeNull();
@@ -335,6 +391,29 @@ describe("Oh My Pi's launch host, against the fake omp", () => {
     expect(fake.sessionFiles()).toHaveLength(1);
     expect((await host.sessions())(session)).toMatchObject({ state: "running" });
   }, 15_000);
+
+  test("Start in Rex: `omp --resume <id>` in the folder, on the file the Inbox wrote for it, named for the thread", async () => {
+    const { fake, host, folder, env } = setup();
+    const launch: InboxLaunchRecord = { id: "lch_01J00000000000000000000097", agent: "oh-my-pi", session_ref: null, folder, scratch: false, started_at: new Date().toISOString(), model: "anthropic/claude-sonnet-4-5", effort: "high" };
+    mkdirSync(join(folder, "..", "data", "inbox", "launch", launch.id), { recursive: true });
+    const made = await host.rexCommand!(launch, { name: "Tidy the readme", login: env, resume: false });
+    if (!made.ok) throw new Error(made.text);
+    expect(made.session).toMatch(UUID);
+    expect(made.command).toContain(`'omp' '--resume' '${made.session}' '--model' 'anthropic/claude-sonnet-4-5' '--thinking' 'high'`);
+    expect(made.command).not.toContain("--name");
+    const [file] = fake.sessionFiles();
+    expect(JSON.parse(readFileSync(file!, "utf8").split("\n")[0]!)).toMatchObject({ id: made.session, cwd: folder, title: "Tidy the readme" });
+  });
+
+  test("the menus: thinking levels from `omp --help`, models from `omp models --json`", async () => {
+    const { fake, host } = setup();
+    fake.configure({ models: [{ kind: "chat", selector: "anthropic/claude-sonnet-4-5", thinking: ["low", "high"] }, { kind: "image", selector: "openai/gpt-image-1" }] });
+    // Read once Oh My Pi is found (its path and version key the lists).
+    expect(await host.available()).toMatchObject({ ok: true });
+    const choices = await host.choices!();
+    expect(choices).toMatchObject({ effort_word: "Thinking", models: ["anthropic/claude-sonnet-4-5"], model_efforts: { "anthropic/claude-sonnet-4-5": ["low", "high"] } });
+    expect(choices!.efforts).toContain("high");
+  });
 
   test("an extension dialog (an approval Oh My Pi asks before an action) is answered Cancel, and the thread says so as Oh My Pi", async () => {
     const { fake, started, agentNotes } = setup({ noConnect: true, dialogOnStart: true, dialog: { method: "select", title: "Allow bash: rm -rf build?", options: ["Approve", "Deny"] } });
@@ -386,6 +465,27 @@ describe("Oh My Pi's launch host, against the fake omp", () => {
     expect(await host.available()).toMatchObject({ ok: false, reason: "Oh My Pi 19.1.0 is older than 19.2.1" });
     fake.setInstalled(false);
     expect(await host.available()).toMatchObject({ ok: false, missing: true, code: "missing" });
+  });
+
+  test("a linked plugin (`omp plugin link`: in node_modules, no dependency in package.json) counts; turned off in the lock it does not", async () => {
+    const { fake, host, home, root } = setup();
+    fake.setExtension(false);
+    const plugins = join(home, ".omp", "plugins");
+    mkdirSync(join(plugins, "node_modules", "@plannotator"), { recursive: true });
+    writeFileSync(join(plugins, "package.json"), JSON.stringify({ name: "omp-plugins", private: true }));
+    const checkout = join(root, "pi-extension");
+    mkdirSync(checkout);
+    symlinkSync(checkout, join(plugins, "node_modules", "@plannotator", "pi-extension"));
+    const lock = join(plugins, "omp-plugins.lock.json");
+    writeFileSync(lock, JSON.stringify({ plugins: { "@plannotator/pi-extension": { version: "0.29.0", enabled: true } }, settings: {} }));
+    expect(ompPluginInstalled(plugins)).toBe(true);
+    expect(await host.available()).toMatchObject({ ok: true });
+    writeFileSync(lock, JSON.stringify({ plugins: { "@plannotator/pi-extension": { version: "0.29.0", enabled: false } }, settings: {} }));
+    expect(ompPluginInstalled(plugins)).toBe(false);
+    // Neither listed nor linked: missing.
+    rmSync(join(plugins, "node_modules"), { recursive: true });
+    rmSync(lock);
+    expect(ompPluginInstalled(plugins)).toBe(false);
   });
 
   test("with the extension missing, no omp runs at all, not even --version", async () => {

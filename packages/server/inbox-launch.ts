@@ -953,7 +953,7 @@ export function createInboxLaunch(options: {
     host: LaunchHost,
     launch: InboxLaunchRecord,
     input: { name: string; login: LaunchEnv; resume: boolean; fresh?: boolean },
-  ): Promise<{ ok: true; session: string; ref: string; line: string | null; pane: InboxPlace | null } | ({ ok: false } & LaunchStartFailure) | { away: "absent" | "server" | "shared" | "refused" }> => {
+  ): Promise<{ ok: true; session: string; ref: string; line: string | null; pane: InboxPlace | null } | ({ ok: false } & LaunchStartFailure) | { away: "absent" | "server" | "shared" | "refused"; session?: string }> => {
     // Why Rex is not here: a Mac's app is not open; a headless Rex's server is not running.
     const absent = options.rex?.headless ? ("server" as const) : ("absent" as const);
     if (!options.rex || !host.rexCommand) return { away: absent };
@@ -969,7 +969,8 @@ export function createInboxLaunch(options: {
     log(`Inbox launch ${launch.id}: Rex ${opened.opened ? "made the tab" : opened.sent ? "was asked, no answer" : !opened.opened && opened.refused ? "said no" : "is not here"}`);
     if (opened.opened) return { ok: true, session: made.session, ref: made.ref, line: opened.line, pane: opened.block ? { kind: "rex", session: opened.session, block: opened.block } : null };
     if (opened.sent) return { ok: true, session: made.session, ref: made.ref, line: null, pane: null };
-    return { away: opened.refused ? "refused" : opened.shared ? "shared" : absent };
+    // The session `rexCommand` made goes with the answer: the background start falls back onto it, never a second one.
+    return { away: opened.refused ? "refused" : opened.shared ? "shared" : absent, session: made.session };
   };
 
   /** A launch's Rex record once Rex made its tab: where, and the pane (for Stop). */
@@ -1001,7 +1002,8 @@ export function createInboxLaunch(options: {
       const asked = wantsRex ? await startInRex(root, host, launch, { name, login, resume: false }) : null;
       const away = asked && "away" in asked ? asked.away : null;
       const viaRex = asked && !("away" in asked) ? asked : null;
-      const result = viaRex ?? (await host.start(launch, { name, login }));
+      const prepared = asked && "away" in asked ? asked.session : undefined;
+      const result = viaRex ?? (await host.start(launch, { name, login, ...(prepared ? { session: prepared } : {}) }));
       // Rex not here, or it said no: it started in the background, and the line says why.
       const rex = !wantsRex ? undefined : away === "refused" ? { refused: true as const } : away ? { unavailable: true as const, ...(away === "server" || away === "shared" ? { why: away } : {}) } : viaRex?.ok && viaRex.line ? rexRecord(viaRex.line, viaRex.pane) : undefined;
       // Deleted while it started: the session it made goes too (one in Rex is Rex's: left), and the thread stays as the person left it.

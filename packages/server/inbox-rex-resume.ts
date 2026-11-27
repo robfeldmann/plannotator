@@ -92,7 +92,7 @@ function sessionRows(listing: string, session: string): Map<number, { ppid: numb
 }
 
 /** The agents' own programs, by the basename of a command's first word (or of a script `node` or `bun` runs). */
-const AGENT_PROGRAMS = new Set(["claude", "pi", "opencode", "opencode2"]);
+const AGENT_PROGRAMS = new Set(["claude", "pi", "omp", "opencode", "opencode2"]);
 
 /** Whether `command` runs an agent itself, not a shell or wrapper (`sh -c`, `tmux`, `env`) with the agent's argv in it. */
 export function inboxCommandIsAgent(command: string, programs: readonly string[] = []): boolean {

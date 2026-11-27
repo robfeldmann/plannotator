@@ -685,8 +685,8 @@ describe("Settings → Agents: Start new agents in", () => {
         "local",
       );
     const saved = (await (await route({ start_in: "rex" }))!.json()) as { launch: Record<string, unknown> };
-    // Claude Code, Pi and OpenCode connect by themselves from a terminal; Codex never starts in Rex (no dead choice).
-    expect(saved.launch).toMatchObject({ start_in: "rex", rex_agents: ["claude-code", "pi", "opencode", FAKE] });
+    // Claude Code, Pi, Oh My Pi and OpenCode connect by themselves from a terminal; Codex never starts in Rex (no dead choice).
+    expect(saved.launch).toMatchObject({ start_in: "rex", rex_agents: ["claude-code", "pi", "oh-my-pi", "opencode", FAKE] });
     expect(saved.launch.rex_here).toBeUndefined();
     expect(JSON.parse(readFileSync(join(dataDir, "config.json"), "utf8")).inboxLaunch.startIn).toBe("rex");
     const back = (await (await route({ start_in: "inbox" }))!.json()) as { launch: Record<string, unknown> };

@@ -1,9 +1,10 @@
 /**
  * Oh My Pi through the real launch engine (inbox-launch.ts with its own hosts, no test host), against the fake `omp`
  * and the fake `pi` (tests/helpers/fake-omp, fake-pi), never the real ones. What each test guards: To offers
- * "Oh My Pi" as its own row beside "Pi" once `omp` and Plannotator's extension in its plugin record are there, and not
- * before; a Send starts `omp --mode rpc` in the project's folder and addresses the thread to the session id Oh My Pi
- * picked, as host `pi` (its extension polls the Inbox as Pi does), which takes the root; Pi's own row still starts Pi.
+ * "Oh My Pi" as its own row beside "Pi", with its model and thinking menus, once `omp` and Plannotator's extension in
+ * its plugin record are there, and not before; a Send writes the session file's header and starts
+ * `omp --mode rpc --resume <id>` in the project's folder on the id the Inbox picked, addressing the thread to it as host
+ * `pi` (its extension polls the Inbox as Pi does), which takes the root; Pi's own row still starts Pi.
  * A reply that Oh My Pi resumes under a newer copy's id moves the thread to that id, and that session takes the reply;
  * later replies to a message from before the move reach it too (its poll's `continues`). With Auto Resume on, a new
  * start never takes a reply waiting for the session it reopened, nor cancels a turn of it.
@@ -95,7 +96,8 @@ describe("Oh My Pi through the launch engine, against the fake omp", () => {
     const { launch } = setup();
     const agents = (await launch.composeBlock())!.agents;
     expect(agents).toContainEqual({ agent: "pi", name: "Pi", scratch_trusted: true });
-    expect(agents).toContainEqual({ agent: "oh-my-pi", name: "Oh My Pi", scratch_trusted: true });
+    // With its model and thinking menus (from `omp --help` and `omp models --json`).
+    expect(agents).toContainEqual(expect.objectContaining({ agent: "oh-my-pi", name: "Oh My Pi", scratch_trusted: true, choices: expect.objectContaining({ effort_word: "Thinking" }) }));
 
     const absent = setup();
     absent.fake.setInstalled(false);
@@ -108,7 +110,7 @@ describe("Oh My Pi through the launch engine, against the fake omp", () => {
     expect(left).not.toContain("oh-my-pi");
   });
 
-  test("Send starts omp in the project's folder; the thread goes to the session Oh My Pi picked, as host pi, which takes the root", async () => {
+  test("Send starts omp in the project's folder on the session id the Inbox picked (its file's header written first); the thread goes to it, as host pi, which takes the root", async () => {
     const { store, project, folder, pi, fake, bridge, launch } = setup();
     fake.configure({ hold: true });
     const target = launch.target({ launch: { agent: "oh-my-pi", project_id: project.id } })!;
@@ -119,7 +121,11 @@ describe("Oh My Pi through the launch engine, against the fake omp", () => {
 
     const session = await until("the session", () => store.message(root.id)!.launch!.session_ref);
     const [start] = fake.starts();
-    expect(start!.argv).toEqual(["--mode", "rpc", "--allow-home"]);
+    // Oh My Pi said where it keeps the folder's sessions; the file there holds the header the Inbox wrote.
+    expect(fake.questions()[0]!.cwd).toBe(folder);
+    expect(start!.argv).toEqual(["--mode", "rpc", "--allow-home", "--resume", session]);
+    const file = fake.sessionFiles().find((f) => f.endsWith(`_${session}.jsonl`))!;
+    expect(JSON.parse(readFileSync(file, "utf8").split("\n")[0]!)).toMatchObject({ type: "session", id: session, cwd: folder, title: "Tidy the readme" });
     expect(start!.cwd).toBe(folder);
     expect(store.message(root.id)!.to).toEqual({ host: "pi", session });
     expect(pi.starts()).toEqual([]);

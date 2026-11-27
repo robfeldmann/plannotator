@@ -48,6 +48,10 @@
  * process writes (`<state>/leases/`). Its extension sends `continues` (the ids its header leads back to) and, started
  * with `PLANNOTATOR_INBOX_NEW_SESSION`, polls nothing as a session Auto Resume opened until `new_session`, as
  * Plannotator's Pi extension does on Oh My Pi. A `form` dialog (its `ask` tool) carries HTML, no title.
+ * A session file already there for `--resume <id>` (the header the Inbox writes) opens as it is: `get_state`'s
+ * `sessionName` is its header's `title`. With `--no-extensions` (the Inbox's question of where it keeps a folder's
+ * sessions) it is a fresh session with no extension, claim or lease, Auto Resume off; config `dirFail` makes that
+ * question exit 1 with those words. `omp --help` names `--thinking=<value>`; `omp models --json` prints config `models`.
  *
  * State in $FAKE_PI_STATE: config.json (read on each use), calls.jsonl (argv,
  * cwd, env names, the data dir and Inbox-tool values it got), pids.log,
@@ -94,6 +98,16 @@ if (args[0] === "--version") {
   process.exit(0);
 }
 
+// `omp --help` names `--thinking=<value>` and its levels; `omp models --json` prints config `models` (`{ models: [...] }`).
+if (OMP && args[0] === "--help") {
+  process.stdout.write("omp v19.2.1\nFLAGS\n  --model=<value>  Model to use\n  --thinking=<value>  Set thinking level: off, minimal, low, medium, high, xhigh, max, auto\n  --allow-home  Allow running in the home directory\n");
+  process.exit(0);
+}
+if (OMP && args[0] === "models") {
+  process.stdout.write(JSON.stringify({ models: config().models ?? [] }));
+  process.exit(0);
+}
+
 // Without `--mode rpc`: Pi in a terminal on `--session-id` (Open in Terminal, Copy attach command). No RPC;
 // the extension's bridge poll only (with the Inbox tool on, as there); it runs until SIGTERM or SIGINT.
 const terminal = flag("--mode") !== "rpc";
@@ -102,10 +116,18 @@ if (terminal && !flag(ID_FLAG)) {
   process.stderr.write("fake pi: only --version, --mode rpc and a terminal on --session-id\n");
   process.exit(2);
 }
+// Oh My Pi with `--no-extensions` (the launch host's folder question, its `--config` overlay turning Auto Resume off):
+// a fresh session with no extension, no claim and no lease; `get_state` names the file it would write, writing none.
+// Config `dirFail`: it exits 1 with these words instead.
+const noExtensions = OMP && args.includes("--no-extensions");
+if (noExtensions && config().dirFail) {
+  process.stderr.write(`${config().dirFail}\n`);
+  process.exit(1);
+}
 
 // `let`: Oh My Pi's session id changes on `new_session`, on Auto Resume and on a resume that answers as another copy.
 let sessionId = flag(ID_FLAG) || (OMP ? crypto.randomUUID() : undefined);
-if (!terminal && config().startFail) {
+if (!terminal && !noExtensions && config().startFail) {
   process.stderr.write(`${config().startFail}\n`);
   process.exit(1);
 }
@@ -174,7 +196,7 @@ const newestHere = () =>
     .at(-1);
 // Auto Resume on (main.ts createSessionManager: `continueRecent`): the newest session in this folder, not a new one;
 // a new one after all when another live process writes that one (session-storage.ts isSessionOwnedElsewhere).
-const recent = OMP && !terminal && !flag("--resume") && config().autoResume ? newestHere() : undefined;
+const recent = OMP && !terminal && !noExtensions && !flag("--resume") && config().autoResume ? newestHere() : undefined;
 if (recent && !heldElsewhere(idOfFile(recent))) {
   sessionFile = recent;
   sessionId = idOfFile(sessionFile);
@@ -216,8 +238,9 @@ const writeLine = (entry, answer = false) => {
   }
   fs.appendFileSync(sessionFile, line);
 };
-let sessionName = flag("--name");
-if (OMP && !terminal) lease();
+// Oh My Pi names a session by its header's `title` (the Inbox writes it there before the start), else by `set_session_name`.
+let sessionName = OMP ? (!unwritten && fs.existsSync(sessionFile) ? JSON.parse(fs.readFileSync(sessionFile, "utf8").split("\n")[0]).title : undefined) : flag("--name");
+if (OMP && !terminal && !noExtensions) lease();
 
 // ── The extension: the session claim (packages/shared/inbox/pi-session-claim.ts) ──
 // The default data dir only inside a scratch HOME: never the account's real ~/.plannotator.
@@ -249,7 +272,7 @@ const claim = () => {
     fs.writeFileSync(claimFile, JSON.stringify({ session: sessionId, pid: process.pid, rpc: !terminal, title: process.title, owner: "fake-pi" }));
   } catch {}
 };
-claim();
+if (!noExtensions) claim();
 if (claimRoot) {
   process.on("exit", () => {
     try {
@@ -456,7 +479,7 @@ const continuesLine = () => {
 const reopened = OMP && process.env.PLANNOTATOR_INBOX_NEW_SESSION === "1" && messageCount() > 0 ? sessionId : null;
 async function extension() {
   // `noConnect` is the RPC process's; a terminal's Pi connects whenever the Inbox tool is on.
-  if (!on(process.env.PLANNOTATOR_INBOX_TOOL) || (!terminal && config().noConnect)) return extensionStarted();
+  if (noExtensions || !on(process.env.PLANNOTATOR_INBOX_TOOL) || (!terminal && config().noConnect)) return extensionStarted();
   if (!process.env.PLANNOTATOR_DATA_DIR && !scratchHome) {
     process.stderr.write(`fake pi: no PLANNOTATOR_DATA_DIR and HOME (${home || "unset"}) is not a scratch folder; not connecting\n`);
     return extensionStarted();
@@ -560,7 +583,7 @@ async function extension() {
 }
 void extension();
 // An extension that asks as the session starts (config `dialogOnStart`), before any turn.
-const startDialog = !terminal && config().dialogOnStart ? askDialog() : Promise.resolve();
+const startDialog = !terminal && !noExtensions && config().dialogOnStart ? askDialog() : Promise.resolve();
 // Every `session_start` handler done (the dialog answered, the extension's poll under way, config `startMs` for other
 // extensions'): the frames held meanwhile are handled, in the order they came.
 if (held) {
@@ -571,4 +594,4 @@ if (held) {
   });
 }
 // A turn as the session starts (config `turnOnStart`), as an extension's own prompt would run one.
-if (!terminal && config().turnOnStart) setTimeout(() => void localTurn(), 200);
+if (!terminal && !noExtensions && config().turnOnStart) setTimeout(() => void localTurn(), 200);

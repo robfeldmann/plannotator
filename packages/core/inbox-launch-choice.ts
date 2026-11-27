@@ -82,6 +82,34 @@ export function parsePiChoices(help: string, listModels: string | null): Omit<In
   return { models, efforts: efforts.length > 0 ? efforts : [...PI_CHOICES_FALLBACK.efforts], effort_word: PI_CHOICES_FALLBACK.effort_word };
 }
 
+/**
+ * Oh My Pi's lists: the thinking levels from `omp --help` (`--thinking=<value> Set thinking level: …`), the models from
+ * `omp models --json` (`{ models: [{ selector, kind, thinking }] }`), each chat model with the levels it takes.
+ */
+export function parseOmpChoices(help: string, modelsJson: string | null): Omit<InboxLaunchChoices, "last"> {
+  const text = help.replace(/\s+/g, " ");
+  const thinking = /--thinking[= ]<[a-z]+> Set thinking level: (.*?)(?: --|$)/.exec(text);
+  const efforts = thinking ? words(thinking[1]!) : [];
+  const models: string[] = [];
+  const modelEfforts: Record<string, string[]> = {};
+  let listed: unknown = null;
+  try {
+    listed = JSON.parse(modelsJson ?? "null");
+  } catch {}
+  const entries = (listed as { models?: unknown } | null)?.models;
+  for (const entry of (Array.isArray(entries) ? entries : []) as { selector?: unknown; kind?: unknown; thinking?: unknown }[]) {
+    if ((entry?.kind !== undefined && entry.kind !== "chat") || !inboxLaunchTokenOk(entry?.selector) || models.includes(entry.selector)) continue;
+    models.push(entry.selector);
+    modelEfforts[entry.selector] = (Array.isArray(entry.thinking) ? entry.thinking : []).filter((level): level is string => inboxLaunchTokenOk(level));
+  }
+  return {
+    models,
+    efforts: efforts.length > 0 ? efforts : [...PI_CHOICES_FALLBACK.efforts],
+    effort_word: PI_CHOICES_FALLBACK.effort_word,
+    ...(models.length > 0 ? { model_efforts: modelEfforts } : {}),
+  };
+}
+
 export function parseCodexModels(answer: unknown): Omit<InboxLaunchChoices, "last"> | null {
   const data = (answer as { data?: unknown } | null)?.data;
   if (!Array.isArray(data)) return null;
@@ -182,11 +210,12 @@ export class LaunchChoiceError extends Error {
   }
 }
 
-/** Checked again here: a record edited by hand never reaches argv unchecked. */
+/** Checked again here: a record edited by hand never reaches argv unchecked. Oh My Pi takes Pi's flags. */
 export function launchChoiceArgs(agent: string, choice: InboxLaunchChoice): string[] {
-  const effortFlag = agent === "pi" ? "--thinking" : agent === "claude-code" ? "--effort" : null;
+  const pi = agent === "pi" || agent === "oh-my-pi";
+  const effortFlag = pi ? "--thinking" : agent === "claude-code" ? "--effort" : null;
   const args: string[] = [];
-  if (inboxLaunchTokenOk(choice.model) && (agent === "claude-code" || agent === "pi")) args.push("--model", choice.model);
+  if (inboxLaunchTokenOk(choice.model) && (agent === "claude-code" || pi)) args.push("--model", choice.model);
   if (effortFlag && inboxLaunchTokenOk(choice.effort)) args.push(effortFlag, choice.effort);
   return args;
 }

@@ -291,9 +291,11 @@ export interface LaunchHost {
   trustCoversHome?(target: LaunchTrustTarget): boolean;
   /**
    * Make the session for a launch, with the person's login env. No first turn: the root is moved to the
-   * session (`settleLaunch`) and its own channel delivers it. It writes its own start.log entries.
+   * session (`settleLaunch`) and its own channel delivers it. It writes its own start.log entries. `session`: the id
+   * `rexCommand` made for this launch when Start in Rex fell back to the background (Rex away or refused); a host
+   * that prepared something for it (Oh My Pi's session file) starts on it, so nothing is left made twice.
    */
-  start(launch: InboxLaunchRecord, input: { name: string; login: LaunchEnv }): Promise<{ ok: true; session: string; ref: string } | ({ ok: false } & LaunchStartFailure)>;
+  start(launch: InboxLaunchRecord, input: { name: string; login: LaunchEnv; session?: string }): Promise<{ ok: true; session: string; ref: string } | ({ ok: false } & LaunchStartFailure)>;
   /**
    * Start in Rex (Settings → Agents' "Start new agents in"): the agent's ordinary interactive command, for a Rex tab
    * to run through the person's login shell. Only a host whose interactive session connects to the Inbox by itself

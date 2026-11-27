@@ -70,6 +70,10 @@ export interface FakePiConfig {
   stateId?: string | null;
   /** Oh My Pi only: its other extensions' `session_start` take this long (ms); every RPC frame but a dialog's answer waits. */
   startMs?: number;
+  /** Oh My Pi only: the folder question (`--no-extensions`) exits 1 with these words. */
+  dirFail?: string | null;
+  /** Oh My Pi only: what `omp models --json` lists. */
+  models?: { provider?: string; kind?: string; id?: string; selector: string; thinking?: string[] }[];
 }
 
 export interface FakePiCall {
@@ -89,9 +93,11 @@ export interface FakePi {
   shell: string;
   configure(patch: FakePiConfig): void;
   calls(): FakePiCall[];
-  /** The `--mode rpc` processes it ran. */
+  /** The `--mode rpc` sessions it ran (not Oh My Pi's folder question). */
   starts(): FakePiCall[];
-  /** The terminal Pis it ran (`pi --session-id` without `--mode rpc`). */
+  /** Oh My Pi's folder questions (`--mode rpc --no-extensions`: where it keeps a folder's sessions). */
+  questions(): FakePiCall[];
+  /** The terminal agents it ran (`pi --session-id` or `omp --resume`, without `--mode rpc`). */
   terminals(): FakePiCall[];
   delivered(): string[];
   dialogs(): { sessionId: string; title: string; response: { cancelled?: boolean; value?: string; confirmed?: boolean } | null }[];
@@ -191,8 +197,9 @@ export function installFakePi(input: { bin: string; state: string; home: string;
       }
     },
     calls: () => lines<FakePiCall>("calls.jsonl"),
-    starts: () => lines<FakePiCall>("calls.jsonl").filter((c) => c.argv.includes("--mode")),
-    terminals: () => lines<FakePiCall>("calls.jsonl").filter((c) => c.argv.includes("--session-id") && !c.argv.includes("--mode")),
+    starts: () => lines<FakePiCall>("calls.jsonl").filter((c) => c.argv.includes("--mode") && !c.argv.includes("--no-extensions")),
+    questions: () => lines<FakePiCall>("calls.jsonl").filter((c) => c.argv.includes("--mode") && c.argv.includes("--no-extensions")),
+    terminals: () => lines<FakePiCall>("calls.jsonl").filter((c) => (c.argv.includes("--session-id") || c.argv.includes("--resume")) && !c.argv.includes("--mode")),
     delivered: () => (existsSync(join(state, "delivered.log")) ? readFileSync(join(state, "delivered.log"), "utf8").split("\n").filter(Boolean) : []),
     dialogs: () => lines("dialogs.jsonl"),
     exits: () => lines("exits.jsonl"),
