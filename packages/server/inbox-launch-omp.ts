@@ -30,7 +30,7 @@
  * - The menus: the thinking levels from `omp --help`, the models from `omp models --json` (each with its own levels).
  * - Start in Rex: `omp --resume <id>` in a Rex tab, on the file the Inbox wrote for it.
  */
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { parseOmpChoices } from "@plannotator/core/inbox-launch-choice";
@@ -135,7 +135,7 @@ export function ompPluginInstalled(dir: string): boolean {
   const deps = readJson(join(dir, "package.json"))?.dependencies;
   let linked = false;
   try {
-    linked = !!lstatSync(join(dir, "node_modules", ...EXTENSION.split("/")));
+    linked = statSync(join(dir, "node_modules", ...EXTENSION.split("/"))).isDirectory();
   } catch {}
   if (!linked && (!deps || typeof deps !== "object" || !Object.hasOwn(deps, EXTENSION))) return false;
   const lock = readJson(join(dir, "omp-plugins.lock.json"))?.plugins as Record<string, { enabled?: unknown }> | undefined;
@@ -237,13 +237,22 @@ const OMP_DIR_MS = 30_000;
  */
 export async function ompSessionDirFor(path: string, folder: string, env: LaunchEnv, overlay: string, timeoutMs = OMP_DIR_MS): Promise<string> {
   const argv = [path, "--mode", "rpc", "--allow-home", "--no-extensions", "--no-skills", "--no-rules", "--no-context-files", "--no-lsp", "--no-title", "--offline", "--config", overlay];
-  const proc = Bun.spawn(argv, { cwd: folder, env, stdin: "pipe", stdout: "pipe", stderr: "pipe", windowsHide: true });
+  // In a process group of its own: its MCP servers end with it, never left behind by the kill below.
+  const proc = Bun.spawn(argv, { cwd: folder, env, stdin: "pipe", stdout: "pipe", stderr: "pipe", windowsHide: true, detached: process.platform !== "win32" });
+  const signal = (name: NodeJS.Signals) => {
+    try {
+      if (process.platform === "win32") proc.kill(name);
+      else process.kill(-proc.pid, name);
+    } catch {
+      // The group has ended already.
+    }
+  };
   const id = "inbox-session-dir";
   const stdin = proc.stdin as { write(text: string): void; flush?(): void; end(): void };
   let timedOut = false;
   const timer = setTimeout(() => {
     timedOut = true;
-    proc.kill("SIGKILL");
+    signal("SIGKILL");
   }, timeoutMs);
   let stderr = "";
   const stderrRead = (async () => {
@@ -272,7 +281,8 @@ export async function ompSessionDirFor(path: string, folder: string, env: Launch
     try {
       stdin.end();
     } catch {}
-    void Promise.race([proc.exited, Bun.sleep(2_000).then(() => proc.kill("SIGKILL"))]);
+    // Its stdin closed, it ends on its own; whatever of its group is left then goes (SIGKILL after 2 s if it is still up).
+    void Promise.race([proc.exited.then(() => "SIGTERM" as const), Bun.sleep(2_000).then(() => "SIGKILL" as const)]).then(signal);
   }
   // Ended (or killed) with no answer: what it said on the way out.
   await Promise.race([stderrRead, Bun.sleep(1_000)]);
@@ -293,6 +303,11 @@ export function ompFlavor(dataDir: string): PiLaunchFlavor {
       writeFileSync(file, "autoResume: false\n");
     }
     return file;
+  };
+  /** A new session's file, its header alone (never over one that is there). */
+  const writeHeader = (file: string, session: string, folder: string, name: string) => {
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, ompSessionHeader(session, folder, name), { flag: "wx", mode: 0o600 });
   };
   return {
     agent: OMP,
@@ -339,20 +354,24 @@ export function ompFlavor(dataDir: string): PiLaunchFlavor {
         if (renamed !== null) writeFileSync(at, renamed);
         return at;
       }
-      mkdirSync(dirname(at), { recursive: true });
-      writeFileSync(at, ompSessionHeader(session, folder, name), { flag: "wx", mode: 0o600 });
+      writeHeader(at, session, folder, name);
       return at;
+    },
+    restore(file, session, folder, name) {
+      if (!existsSync(file)) writeHeader(file, session, folder, name);
     },
     /** The file and the lock Oh My Pi keeps beside it (`.<name>.lock.os`), only while the file holds no turn. */
     discard(file) {
       const session = /_([0-9a-f-]{36})\.jsonl$/i.exec(basename(file))?.[1];
-      if (!session || !ompSessionFileOf(file, session)) return;
+      if (!session || !ompSessionFileOf(file, session)) return false;
       try {
-        if (existsSync(file) && !ompSessionUnused(readFileSync(file, "utf8"))) return;
+        if (existsSync(file) && !ompSessionUnused(readFileSync(file, "utf8"))) return false;
         rmSync(file, { force: true });
         rmSync(join(dirname(file), `.${basename(file)}.lock.os`), { force: true });
+        return true;
       } catch {
         // Unreadable: left as it is.
+        return false;
       }
     },
   };

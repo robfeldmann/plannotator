@@ -958,6 +958,8 @@ export function createInboxLaunch(options: {
     const absent = options.rex?.headless ? ("server" as const) : ("absent" as const);
     if (!options.rex || !host.rexCommand) return { away: absent };
     const made = await host.rexCommand(launch, input);
+    // A tab could not be made for it (Oh My Pi did not say where it keeps the folder's sessions): the background, as when Rex says no.
+    if ("away" in made) return { away: "refused" };
     if (!made.ok) return made;
     const opened = await options.rex.open({
       project: store.project(root.project_id)?.name ?? basename(launch.folder),
@@ -1010,7 +1012,7 @@ export function createInboxLaunch(options: {
       if (store.message(root.id)?.launch?.deleted_at) {
         if (result.ok && viaRex === null) {
           const stop = await host.stop(result.ref);
-          const rm = await host.remove(result.ref);
+          const rm = await host.remove(result.ref, launch);
           log(`Inbox launch ${launch.id}: deleted while starting; removed ${result.ref} (stop ${stop.exitCode}, rm ${rm.exitCode})`);
         }
         await removeScratch(host, launch);
@@ -1870,7 +1872,7 @@ ${result.text}`);
           if (launch.session_ref && !inRex) {
             await settleDeliveries(launch.id);
             const stop = await host.stop(launch.session_ref);
-            const rm = await host.remove(launch.session_ref);
+            const rm = await host.remove(launch.session_ref, launch);
             log(`Inbox launch ${launch.id}: deleted (stop ${stop.exitCode}, rm ${rm.exitCode})`);
           }
           state.permissions.withdrawAll(root);

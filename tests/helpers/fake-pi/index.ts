@@ -125,7 +125,11 @@ const q = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`;
  */
 export type FakePiFlavor = "pi" | "omp";
 
-export function installFakePi(input: { bin: string; state: string; home: string; config?: FakePiConfig; flavor?: FakePiFlavor }): FakePi {
+/**
+ * `dirs`: Oh My Pi's folders where its env puts them (PI_CONFIG_DIR, XDG_DATA_HOME: the test passes that env on to
+ * the Inbox): `plugins` its plugin record, `sessions` its sessions root. Default `~/.omp/plugins`, `~/.omp/agent/sessions`.
+ */
+export function installFakePi(input: { bin: string; state: string; home: string; config?: FakePiConfig; flavor?: FakePiFlavor; dirs?: { plugins?: string; sessions?: string } }): FakePi {
   const { bin, state, home } = input;
   const flavor = input.flavor ?? "pi";
   const command = flavor === "omp" ? "omp" : "pi";
@@ -143,7 +147,7 @@ export function installFakePi(input: { bin: string; state: string; home: string;
   install();
   const settings = join(home, ".pi", "agent", "settings.json");
   // Oh My Pi's plugin record (`omp plugin install`): the plugins folder's package.json and its lock.
-  const plugins = join(agentRoot, "plugins");
+  const plugins = input.dirs?.plugins ?? join(agentRoot, "plugins");
   const setExtension = (on: boolean) => {
     if (flavor === "pi") return writeFileSync(settings, JSON.stringify({ packages: on ? ["npm:@plannotator/pi-extension"] : ["npm:pi-subagents"] }));
     mkdirSync(plugins, { recursive: true });
@@ -216,9 +220,10 @@ export function installFakePi(input: { bin: string; state: string; home: string;
         .map((line) => line.split("\u001f").filter((part, i, all) => i < all.length - 1 || part !== ""));
     },
     sessionFiles() {
-      const root = join(agentRoot, "agent", "sessions");
+      const root = input.dirs?.sessions ?? join(agentRoot, "agent", "sessions");
       if (!existsSync(root)) return [];
-      return readdirSync(root).flatMap((dir) => readdirSync(join(root, dir)).map((name) => join(root, dir, name)));
+      // Not Oh My Pi's lock beside each (`.<file>.lock.os`).
+      return readdirSync(root).flatMap((dir) => readdirSync(join(root, dir)).filter((name) => !name.startsWith(".")).map((name) => join(root, dir, name)));
     },
     setExtension,
     setInstalled(on) {

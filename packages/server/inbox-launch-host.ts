@@ -305,10 +305,12 @@ export interface LaunchHost {
    * prompt in its tab), so there is nothing to resume: it starts on its own id as a first start does, named (Claude
    * Code's `--session-id`, not `--resume`). It writes what the session needs (Claude Code's settings file), or makes the session
    * first when only the agent's server can (OpenCode: a short server of its own, ended before the tab opens); the
-   * agent itself runs only in the tab. No member: this agent always starts in the background (Codex: a Codex in a tab
-   * never tells the Inbox between turns whether it runs, so its line could not say).
+   * agent itself runs only in the tab. `away`: a first start that can't be made for a tab (Oh My Pi did not say where it
+   * keeps the folder's sessions) starts in the background instead, as when Rex said no. No member: this agent always
+   * starts in the background (Codex: a Codex in a tab never tells the Inbox between turns whether it runs, so its line
+   * could not say).
    */
-  rexCommand?(launch: InboxLaunchRecord, input: { name: string; login: LaunchEnv; resume: boolean; fresh?: boolean }): Promise<{ ok: true; session: string; ref: string; command: string } | ({ ok: false } & LaunchStartFailure)>;
+  rexCommand?(launch: InboxLaunchRecord, input: { name: string; login: LaunchEnv; resume: boolean; fresh?: boolean }): Promise<{ ok: true; session: string; ref: string; command: string } | ({ ok: false } & LaunchStartFailure) | { away: true }>;
   /**
    * Start in Rex: whether a process on this computer runs `session`, by `listing` (`ps -A -o pid=,ppid=,command=`),
    * for an agent whose running process does not keep its argv (Pi sets `process.title`). No member: its argv names
@@ -331,11 +333,11 @@ export interface LaunchHost {
    */
   resume(launch: InboxLaunchRecord): Promise<LaunchHostResult & { failure: { code: "untrusted" | "failed"; text: string } | null; session?: string }>;
   stop(ref: string): Promise<LaunchHostResult>;
-  /** Delete, after stop: the host forgets the session. */
-  remove(ref: string): Promise<LaunchHostResult>;
+  /** Delete, after stop: the host forgets the session (`launch`: the deleted thread's, for what the host prepared for it). */
+  remove(ref: string, launch: InboxLaunchRecord): Promise<LaunchHostResult>;
   /** Delete of a scratch folder: everything the agent keeps for that folder. Never a project folder. `skipped`: why it was not run. */
   purge(folder: string): Promise<LaunchHostResult & { skipped?: string }>;
-  /** The command that opens the session in a terminal (⋯'s Copy attach command); null before it exists. */
+  /** The command that opens the session in a terminal (⋯'s Copy attach command); null before it exists, or while there is nothing on disk for it to open. */
   attach(launch: InboxLaunchRecord): string | null;
   /** What Open in Terminal runs: the attach command, else (no session, or `untrusted`) what lets the person trust the folder. */
   terminal(launch: InboxLaunchRecord, untrusted: boolean): string;

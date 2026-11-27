@@ -14,14 +14,18 @@ export const FAKE = "fake-agent" as InboxLaunchAgent;
 
 export function fakeLaunchHost() {
   const calls: string[] = [];
-  /** What the test makes go wrong. `trusted`: the folders it does not trust are the ones `trusted` says no to. */
-  const faults: { resumeThrows: boolean; gate: Promise<void> | null; untrusted: boolean; resumeUntrusted: boolean; offer: LaunchTrustOffer | null; trusted: (folder: string) => boolean } = {
+  /**
+   * What the test makes go wrong. `trusted`: the folders it does not trust are the ones `trusted` says no to. `rexAway`:
+   * a first start can't be made for a tab (as Oh My Pi's when it can't say where it keeps a folder's sessions).
+   */
+  const faults: { resumeThrows: boolean; gate: Promise<void> | null; untrusted: boolean; resumeUntrusted: boolean; offer: LaunchTrustOffer | null; trusted: (folder: string) => boolean; rexAway: boolean } = {
     resumeThrows: false,
     gate: null,
     untrusted: false,
     resumeUntrusted: false,
     offer: null,
     trusted: () => true,
+    rexAway: false,
   };
   let questions: ReturnType<typeof createLaunchQuestions> | null = null;
   const sessions = new Map<string, { ref: string; live: LaunchLive | null; state: "running" | "stopped" }>();
@@ -43,6 +47,7 @@ export function fakeLaunchHost() {
     },
     async rexCommand(launch, input) {
       calls.push(`rexCommand ${input.resume ? (input.fresh ? "fresh" : "resume") : "new"}`);
+      if (faults.rexAway && !input.resume) return { away: true };
       const session = input.resume && launch.session ? launch.session : `session-r${sessions.size + 1}`;
       if (!sessions.has(session)) sessions.set(session, { ref: session, live: null, state: "running" });
       return { ok: true, session, ref: session, command: `cd '${launch.folder}' && exec fake-agent --session ${session}` };

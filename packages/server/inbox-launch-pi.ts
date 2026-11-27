@@ -143,8 +143,13 @@ export interface PiLaunchFlavor {
    * holds no turn. It returns that file, and throws with the reason it could not.
    */
   prepare?(input: { path: string; folder: string; session: string; name: string; env: LaunchEnv; file: string | null }): Promise<string>;
-  /** A first start on a prepared file that failed: the file goes while it holds no turn. */
-  discard?(file: string): void;
+  /**
+   * A prepared file that holds no turn goes, with what the agent keeps beside it (a failed first start; its process
+   * ended; Delete): true when it is gone, so the agent's own Auto Resume never reopens it. One that holds a turn stays.
+   */
+  discard?(file: string): boolean;
+  /** The prepared file, its header alone, written again at `file` when it is not there (Open in Terminal runs `--resume` on it). */
+  restore?(file: string, session: string, folder: string, name: string): void;
 }
 
 /** Pi's own settings file under its agent dir, or null. */
@@ -534,6 +539,25 @@ export function createPiLaunchHost(ctx: LaunchHostContext, options: { handoffMs?
     const record = readRecord(launchId);
     if (record && !record.written && existsSync(record.file)) writeRecord(launchId, { ...record, written: true });
   };
+  /**
+   * The file the Inbox prepared for a launch, discarded while it holds no turn (`flavor.discard`), and recorded unwritten:
+   * a reply writes it again (`prepareSession`), with no note that anything was lost.
+   */
+  const dropUnused = (launchId: string) => {
+    const record = readRecord(launchId);
+    if (record?.header && flavor.discard?.(record.file)) writeRecord(launchId, { ...record, written: false });
+  };
+  /** The prepared file written again when a process that is not the Inbox's (a terminal's) is about to `--resume` it. */
+  const restoreUnused = (launch: InboxLaunchRecord, session: string) => {
+    const record = readRecord(launch.id);
+    if (!record?.header || !flavor.restore || existsSync(record.file) || !basename(record.file).endsWith(`_${session}.jsonl`)) return;
+    try {
+      flavor.restore(record.file, session, launch.folder, nameOf(launch));
+      writeRecord(launch.id, { file: record.file, written: true, header: true });
+    } catch (error) {
+      ctx.log(`Inbox launch ${launch.id}: ${NAME}'s session file ${record.file} could not be written again (${error instanceof Error ? error.message : String(error)})`);
+    }
+  };
 
   /** The last process listing, shared by every session for `LISTING_MS`. */
   let listing: { at: number; text: string | null } | null = null;
@@ -776,6 +800,9 @@ export function createPiLaunchHost(ctx: LaunchHostContext, options: { handoffMs?
       p.busy = false;
       p.pollsAtExit = ctx.bridge.runStateOf(p.session)?.polls ?? 0;
       noteWritten(launch.id);
+      // A prepared file still without a turn goes as its process ends, unless a terminal takes the session over or a
+      // restart is under way: the person's own Oh My Pi with Auto Resume would otherwise reopen it as their latest session.
+      if (p.ending !== "handoff" && !handoffs.has(p.session) && !spawning.has(p.session)) dropUnused(launch.id);
       // A hand-off waiting for this process counts the bridge's polls from now: any later one is the Terminal's Pi.
       if (handoffs.get(p.session)?.pid === proc.pid) handingOff(p.session);
       // Never into a launch folder a Delete removed meanwhile.
@@ -1011,7 +1038,7 @@ export function createPiLaunchHost(ctx: LaunchHostContext, options: { handoffMs?
       const result = await spawnPi(launch, session, input.name, input.login, () => false);
       if (!result.ok) {
         // Try again writes another: the one written for this start goes while it holds no turn.
-        if (prepared) flavor.discard?.(prepared);
+        if (prepared) dropUnused(launch.id);
         ctx.startLog(launch.id, result.output);
         return { ok: false as const, code: result.missing ? ("missing" as const) : ("failed" as const), text: result.text };
       }
@@ -1059,10 +1086,13 @@ export function createPiLaunchHost(ctx: LaunchHostContext, options: { handoffMs?
       const again = input.resume && !!launch.session;
       const session = again ? launch.session! : randomUUID();
       // Oh My Pi opens the Inbox's id only from a file: written before the tab starts (renamed while it holds no turn).
+      // A first start whose file could not be written (Oh My Pi did not say where it keeps the folder's sessions) goes
+      // to the background instead, where it starts on an id of its own.
       if (flavor.prepare && (!again || readRecord(launch.id)?.header)) {
         const made = await prepareSession(launch, session, input.name, input.login);
         if (!made.ok) {
-          ctx.startLog(launch.id, `${BIN}: ${made.text}`);
+          ctx.startLog(launch.id, `${BIN}: ${made.text}${again ? "" : "; not in Rex: it starts in the background"}`);
+          if (!again) return { away: true as const };
           return { ok: false as const, code: "failed" as const, text: piCause(made.text) };
         }
       }
@@ -1167,6 +1197,7 @@ export function createPiLaunchHost(ctx: LaunchHostContext, options: { handoffMs?
         }
         if (!result.ok) {
           if (result.stray && record) writeRecord(launch.id, { ...record, stray: true });
+          if (record?.header) dropUnused(launch.id);
           return { exitCode: 1, text: result.output, failure: { code: "failed", text: result.text } };
         }
         // Oh My Pi went on in a newer copy of this conversation (another id that leads back to this one): the thread takes it.
@@ -1195,8 +1226,11 @@ export function createPiLaunchHost(ctx: LaunchHostContext, options: { handoffMs?
       if (!p) return { exitCode: 0, text: "not running in this Inbox" };
       return { exitCode: code ?? 1, text: code === null ? "did not end; killed" : `ended ${code}` };
     },
-    /** Pi keeps no list of sessions: nothing to remove (its session file stays, as a transcript does). */
-    remove: async (): Promise<LaunchHostResult> => ({ exitCode: 0, text: `${NAME} keeps no session list` }),
+    /** Pi keeps no list of sessions: its session file stays, as a transcript does; one the Inbox prepared that holds no turn goes. */
+    remove: async (_ref: string, launch: InboxLaunchRecord): Promise<LaunchHostResult> => {
+      dropUnused(launch.id);
+      return { exitCode: 0, text: `${NAME} keeps no session list` };
+    },
     /**
      * Delete of a scratch folder: the Pi session files whose header names that folder exactly, in Pi's default
      * sessions folder for it, and that folder once empty. Nothing else, never through a link.
@@ -1230,6 +1264,8 @@ export function createPiLaunchHost(ctx: LaunchHostContext, options: { handoffMs?
             const header = name.endsWith(".jsonl") && lstatSync(file).isFile() ? piSessionCwd(file) : null;
             if (!header || !names.has(header)) continue;
             rmSync(file, { force: true });
+            // Oh My Pi's lock beside it, which it leaves when it ends (Pi keeps none).
+            rmSync(join(dir, `.${name}.lock.os`), { force: true });
             removed.push(name);
           } catch {
             // One file that can't be read or removed stays; the rest go.
@@ -1253,6 +1289,9 @@ export function createPiLaunchHost(ctx: LaunchHostContext, options: { handoffMs?
       if (!session || running(session) || spawning.has(session) || handingOff(session) || heldElsewhere(session)) return null;
       const live = ctx.bridge.runStateOf(session);
       if (live && live.polls > (procs.get(session)?.pollsAtExit ?? -1)) return null;
+      // A prepared file discarded as its process ended: nothing on disk for `--resume` to open until a reply (or Open in Terminal) writes it again.
+      const record = flavor.restore ? readRecord(launch.id) : null;
+      if (record?.header && !record.written && !existsSync(record.file)) return null;
       return piAttachCommand(launch.folder, session, dataDirArg(), flavor);
     },
     /**
@@ -1273,6 +1312,8 @@ export function createPiLaunchHost(ctx: LaunchHostContext, options: { handoffMs?
       const cancels = mark && mark.cancel === null ? mark : null;
       if (cancels) cancels.cancel = "handoff";
       const p = running(session);
+      // The terminal's `--resume` opens the prepared file: written again when its process here discarded it.
+      if (!p) restoreUnused(launch, session);
       const wasHandedBack = handedBack.delete(session);
       const handoff: PiHandoff = { pid: p?.proc.pid ?? null, since: Date.now(), baseline: null, sawLive: false };
       handoffs.set(session, handoff);
@@ -1323,7 +1364,7 @@ export function createPiLaunchHost(ctx: LaunchHostContext, options: { handoffMs?
         const record = readRecord(launch.id);
         // `--resume` once answered with a session that is not this one: a reply is refused with these words, so the line says them.
         if (record?.stray) return STRAY(NAME);
-        if (record && !record.written && !existsSync(record.file)) return piUnsavedNote(NAME);
+        if (record && !record.written && !record.header && !existsSync(record.file)) return piUnsavedNote(NAME);
       }
       if (handedBack.has(session)) return PI_HANDED_BACK_NOTE;
       const p = procs.get(session);

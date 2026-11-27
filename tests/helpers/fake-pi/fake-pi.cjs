@@ -34,24 +34,28 @@
  * frame first and makes its own session id (no `--session-id`), named over RPC (`set_session_name`);
  * `--resume <id>` reopens that session's file (any cwd's folder) and exits 1 with `Session "<id>" not found.`
  * when there is none; the file is written only from the first answer on; sessions live under
- * `$PI_CODING_AGENT_DIR` else `~/.omp/agent`, in Oh My Pi's folder names (`-tmp-<relative>` under the temp
- * root, `-<relative>` under home, else `--<absolute>--`); `omp --resume <id>` alone is the terminal's. Its
+ * `$PI_CODING_AGENT_DIR` else `~/<PI_CONFIG_DIR or .omp>/agent` (`$XDG_DATA_HOME/omp/sessions` once `$XDG_DATA_HOME/omp`
+ * exists), in Oh My Pi's folder names (`-tmp-<relative>` under the temp root, `-<relative>` under home, else
+ * `--<absolute>--`); `omp --resume <id>` alone is the terminal's. Its
  * extension polls as host `pi` and says `plugin.host: "oh-my-pi"`, as Plannotator's Pi extension does there.
- * Config `autoResume`: a start with no `--resume` reopens the newest session in its folder (Oh My Pi's Auto Resume
+ * Config `autoResume`, which a `--config` overlay (a YAML file, or `autoResume:<value>`) overrides: a start with no
+ * `--resume` reopens the newest session in its folder (autoresumed.jsonl lists each, as Oh My Pi's Auto Resume
  * setting); RPC `new_session` then makes a new id with its file on disk at once (`newSessionCancelled`: an
  * extension refused it). Config `resumeAs`: `--resume <id>` answers as another copy of that conversation, a new id
  * whose header points back (`continuation`: `continuationOf` and `parentSession`; `fork`: `parentSession`), or as
  * `stranger`, a new id that points back to nothing. rpc.jsonl lists each `new_session`.
  * As Oh My Pi's RPC mode, every frame but a dialog's answer is held until the `session_start` handlers are done (a
  * start dialog answered, the extension's poll under way, config `startMs`); `new_session` cancels a turn under way
- * (cancelled.jsonl: delivered, never answered); Auto Resume never picks a session with no turn, nor one another live
+ * (cancelled.jsonl: delivered, never answered); Auto Resume picks only a session with a turn or a title in its header
+ * (Oh My Pi's isEmptySession), never one another live
  * process writes (`<state>/leases/`). Its extension sends `continues` (the ids its header leads back to) and, started
  * with `PLANNOTATOR_INBOX_NEW_SESSION`, polls nothing as a session Auto Resume opened until `new_session`, as
  * Plannotator's Pi extension does on Oh My Pi. A `form` dialog (its `ask` tool) carries HTML, no title.
- * A session file already there for `--resume <id>` (the header the Inbox writes) opens as it is: `get_state`'s
- * `sessionName` is its header's `title`. With `--no-extensions` (the Inbox's question of where it keeps a folder's
- * sessions) it is a fresh session with no extension, claim or lease, Auto Resume off; config `dirFail` makes that
- * question exit 1 with those words. `omp --help` names `--thinking=<value>`; `omp models --json` prints config `models`.
+ * A session file already there for `--resume <id>` (the header the Inbox writes) opens as it is, plus a
+ * `model_change` entry once: `get_state`'s `sessionName` is its header's `title`. Each file it has on disk gets
+ * Oh My Pi's lock beside it (`.<file>.lock.os`), left behind when it ends. With `--no-extensions` (the Inbox's
+ * question of where it keeps a folder's sessions) it is a fresh session with no extension, claim, lease or lock;
+ * config `dirFail` makes that question exit 1 with those words. `omp --help` names `--thinking=<value>`; `omp models --json` prints config `models`.
  *
  * State in $FAKE_PI_STATE: config.json (read on each use), calls.jsonl (argv,
  * cwd, env names, the data dir and Inbox-tool values it got), pids.log,
@@ -135,7 +139,11 @@ fs.appendFileSync(path.join(STATE, "pids.log"), `${process.pid}\n`);
 
 // ── The session file ──
 const home = process.env.HOME || "";
-const agentDir = process.env.PI_CODING_AGENT_DIR || path.join(home, OMP ? ".omp" : ".pi", "agent");
+// Oh My Pi's folders (utils dirs.ts, the default profile): `~/<PI_CONFIG_DIR or .omp>/agent`, `PI_CODING_AGENT_DIR` over
+// it; its sessions under `$XDG_DATA_HOME/omp/sessions` (no `agent/`) once that folder exists and the agent dir is the default one.
+const agentDir = process.env.PI_CODING_AGENT_DIR || path.join(home, OMP ? process.env.PI_CONFIG_DIR || ".omp" : ".pi", "agent");
+const xdgData = OMP && !process.env.PI_CODING_AGENT_DIR && process.env.XDG_DATA_HOME ? path.join(process.env.XDG_DATA_HOME, "omp") : null;
+const sessionsRoot = xdgData && fs.existsSync(xdgData) ? path.join(xdgData, "sessions") : path.join(agentDir, "sessions");
 const cwd = path.resolve(process.cwd());
 /** Oh My Pi's folder name for a cwd: the temp root first, then home, else the absolute path. */
 const ompDirName = (at) => {
@@ -151,12 +159,12 @@ const ompDirName = (at) => {
   if (inHome !== null) return encode("-", inHome);
   return `--${real.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`;
 };
-const sessionDir = path.join(agentDir, "sessions", OMP ? ompDirName(cwd) : `--${cwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`);
+const sessionDir = path.join(sessionsRoot, OMP ? ompDirName(cwd) : `--${cwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`);
 fs.mkdirSync(sessionDir, { recursive: true });
 let sessionFile = fs.readdirSync(sessionDir).find((name) => name.endsWith(`_${sessionId}.jsonl`));
 if (OMP && !sessionFile && flag("--resume")) {
   // `--resume <id>` finds the session in any cwd's folder; none: Oh My Pi's error, exit 1.
-  const root = path.join(agentDir, "sessions");
+  const root = sessionsRoot;
   for (const dir of fs.readdirSync(root)) {
     const found = fs.readdirSync(path.join(root, dir)).find((name) => name.endsWith(`_${sessionId}.jsonl`));
     if (found) sessionFile = path.join("..", dir, found);
@@ -187,19 +195,42 @@ const heldElsewhere = (id) => {
     return false;
   }
 };
-/** The newest session in this folder with a turn in it (session-listing.ts findMostRecentNonEmptySession: an empty one is never picked). */
+/**
+ * The newest session in this folder worth resuming (session-listing.ts findMostRecentNonEmptySession, isEmptySession):
+ * one with a `message` in it, or a title in its header (a named session counts even with no turn).
+ */
 const newestHere = () =>
   fs
     .readdirSync(sessionDir)
-    .filter((name) => name.endsWith(".jsonl") && idOfFile(name) && fs.readFileSync(path.join(sessionDir, name), "utf8").split("\n").filter(Boolean).length > 1)
+    .filter((name) => {
+      if (!name.endsWith(".jsonl") || !idOfFile(name)) return false;
+      const entries = fs.readFileSync(path.join(sessionDir, name), "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
+      return entries.some((entry) => entry.type === "message") || !!entries[0]?.title;
+    })
     .sort()
     .at(-1);
+/** A setting as `--config` overlays give it (a YAML file's `key: value` line, or `key:value` itself), else undefined. */
+const overlaid = (key) => {
+  let value;
+  args.forEach((arg, at) => {
+    if (arg !== "--config" || !args[at + 1]) return;
+    const given = args[at + 1];
+    const text = fs.existsSync(given) ? fs.readFileSync(given, "utf8") : given;
+    for (const line of text.split("\n")) {
+      const match = /^\s*([\w.]+)\s*[:=]\s*(.*?)\s*$/.exec(line);
+      if (match && match[1] === key) value = match[2];
+    }
+  });
+  return value;
+};
+const autoResume = overlaid("autoResume") !== undefined ? overlaid("autoResume") === "true" : !!config().autoResume;
 // Auto Resume on (main.ts createSessionManager: `continueRecent`): the newest session in this folder, not a new one;
 // a new one after all when another live process writes that one (session-storage.ts isSessionOwnedElsewhere).
-const recent = OMP && !terminal && !noExtensions && !flag("--resume") && config().autoResume ? newestHere() : undefined;
+const recent = OMP && !terminal && !flag("--resume") && autoResume ? newestHere() : undefined;
 if (recent && !heldElsewhere(idOfFile(recent))) {
   sessionFile = recent;
   sessionId = idOfFile(sessionFile);
+  append("autoresumed.jsonl", { file: path.join(sessionDir, recent), noExtensions });
 }
 if (sessionFile) sessionFile = path.resolve(sessionDir, sessionFile);
 if (OMP && !terminal && sessionFile && flag("--resume") && config().resumeAs) {
@@ -227,7 +258,8 @@ if (OMP && !terminal && sessionFile && flag("--resume") && config().resumeAs) {
   sessionFile = path.join(sessionDir, `${new Date().toISOString().replace(/[:.]/g, "-")}_${sessionId}.jsonl`);
   fs.writeFileSync(sessionFile, `${JSON.stringify({ type: "session", version: 3, id: sessionId, timestamp: new Date().toISOString(), cwd })}\n`);
 }
-const messageCount = () => (unwritten ? unwritten.join("") : fs.readFileSync(sessionFile, "utf8")).split("\n").filter(Boolean).length - 1;
+// Its turns: every line but the header and Oh My Pi's `model_change`.
+const messageCount = () => (unwritten ? unwritten.join("") : fs.readFileSync(sessionFile, "utf8")).split("\n").filter((line) => line && !line.includes('"type":"model_change"')).length - 1;
 /** One line of the session file (Oh My Pi's: held until an answer is written). */
 const writeLine = (entry, answer = false) => {
   const line = `${JSON.stringify(entry)}\n`;
@@ -235,12 +267,22 @@ const writeLine = (entry, answer = false) => {
   if (unwritten) {
     fs.writeFileSync(sessionFile, unwritten.join(""));
     unwritten = null;
+    lockFile();
   }
   fs.appendFileSync(sessionFile, line);
 };
 // Oh My Pi names a session by its header's `title` (the Inbox writes it there before the start), else by `set_session_name`.
 let sessionName = OMP ? (!unwritten && fs.existsSync(sessionFile) ? JSON.parse(fs.readFileSync(sessionFile, "utf8").split("\n")[0]).title : undefined) : flag("--name");
 if (OMP && !terminal && !noExtensions) lease();
+/** Oh My Pi's lock beside a session file it has open (`.<name>.lock.os`), left where it is when it ends. */
+const lockFile = () => {
+  if (OMP && !noExtensions && sessionFile && fs.existsSync(sessionFile)) fs.writeFileSync(path.join(path.dirname(sessionFile), `.${path.basename(sessionFile)}.lock.os`), String(process.pid));
+};
+// Opening a file that holds its header alone (the Inbox's), Oh My Pi adds its model to it (a `model_change` entry).
+if (OMP && !noExtensions && !unwritten && sessionFile && fs.existsSync(sessionFile) && fs.readFileSync(sessionFile, "utf8").split("\n").filter(Boolean).length === 1) {
+  fs.appendFileSync(sessionFile, `${JSON.stringify({ type: "model_change", id: crypto.randomUUID().slice(0, 8), timestamp: new Date().toISOString(), model: "fake/model" })}\n`);
+}
+lockFile();
 
 // ── The extension: the session claim (packages/shared/inbox/pi-session-claim.ts) ──
 // The default data dir only inside a scratch HOME: never the account's real ~/.plannotator.
@@ -361,6 +403,7 @@ function handle(command) {
     sessionFile = path.join(sessionDir, `${new Date().toISOString().replace(/[:.]/g, "-")}_${sessionId}.jsonl`);
     unwritten = null;
     fs.writeFileSync(sessionFile, `${JSON.stringify({ type: "session", version: 3, id: sessionId, timestamp: new Date().toISOString(), cwd })}\n`);
+    lockFile();
     sessionName = undefined;
     claim();
     lease();

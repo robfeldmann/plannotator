@@ -199,6 +199,15 @@ describe("Start in Rex", () => {
     expect(launch.attachOf(root.thread_id)).not.toBeNull();
   });
 
+  test("the agent can't make a tab's command for a first start (Oh My Pi can't say where it keeps the folder's sessions): Rex is never asked, and the agent starts in the background", async () => {
+    const { fake, opens, send } = setup();
+    fake.faults.rexAway = true;
+    const { root } = await send();
+    expect(opens).toEqual([]);
+    expect(fake.calls).toEqual(["rexCommand new", "start Tidy"]);
+    expect(root.launch).toMatchObject({ session_ref: "f1", rex: { refused: true } });
+  });
+
   test("Rex asked for the tab but never answered: counted as started in Rex (the tab may run it), never started twice", async () => {
     const { fake, send } = setup({ answer: async () => ({ opened: false, sent: true }) });
     const { root } = await send();
